@@ -138,7 +138,12 @@ import EliaTopBarKit
     }
     private func scheduleRetract(for agentName: String, after duration: TimeInterval) {
         retractTimers[agentName]?.invalidate()
-        retractTimers[agentName]=Timer.scheduledTimer(withTimeInterval: duration, repeats:false){ [weak self] _ in Task{ @MainActor [weak self] in guard let self else{return}; if self.hoverStates[agentName]==true{return}; self.retract(for:agentName) } }
+        retractTimers[agentName]=Timer.scheduledTimer(withTimeInterval: duration, repeats:false){ [weak self] _ in Task{ @MainActor [weak self] in guard let self else{return}; if self.hoverStates[agentName]==true{return}; 
+            // A Devin run reports nothing to the bridge, and its first token can
+            // land well after this timer would close an empty panel. Closing it
+            // there is what makes a live run look like it never streamed.
+            if DevinRunner.shared.isRunning(agentName) { self.scheduleRetract(for: agentName, after: duration); return }
+            self.retract(for:agentName) } }
     }
     var panelCount: Int { panels.count }
     var pooledPanelCount: Int { panelPool.count }
@@ -577,11 +582,14 @@ struct RunPopupView: View {
         return (liveRunning ? "live" : "done", liveRunning ? .orange : .secondary, liveRunning ? .orange : nil)
     }
     private func fetchAgentStatus(){
+        // A Devin run never reaches the bridge, so `/status` reports it as not
+        // running while it is. The local run is the truth here.
+        let devinLive = DevinRunner.shared.isRunning(agentName)
         guard let url=URL(string:"\(baseURL)/status/\(agentName)") else { return }
         URLSession.shared.dataTask(with: EliaAuth.authorize(url)){ data,_,_ in
             guard let data=data, let json=try? JSONSerialization.jsonObject(with:data) as? [String:Any] else { return }
             DispatchQueue.main.async{
-                let running = json["running"] as? Bool
+                let running = devinLive ? true : (json["running"] as? Bool)
                 agentRunning = running
                 agentLastError = json["last_error"] as? String
                 agentEnabled = json["enabled"] as? Bool

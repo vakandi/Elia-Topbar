@@ -89,6 +89,8 @@ struct LogPopoverView: View {
     @State private var sessionsLoading = true
     @State private var sessionsError: String?
     @State private var selectedSessionId: String?
+    /// Last Devin session this panel auto-opened, so a manual pick wins.
+    @State private var autoSelectedDevinSession: String?
     @State private var messages: [SessionLogEntry] = []
     @State private var messagesLoading = false
     @State private var messagesError: String?
@@ -226,6 +228,7 @@ struct LogPopoverView: View {
         .onReceive(LivestreamStore.shared.throttled) { agent in
             if agent == subworkerName {
                 verticalTodos = feed.todos.map { TodoItem(content: $0.content, status: $0.status, priority: $0.priority) }
+                autoSelectDevinRunIfNeeded()
             }
         }
         .onReceive(LivestreamStore.shared.subagentThrottled) { key in
@@ -283,6 +286,11 @@ struct LogPopoverView: View {
 
             Divider()
 
+            if let devinSession = DevinRunner.shared.session(for: subworkerName) {
+                devinSessionRow(devinSession)
+                Divider()
+            }
+
             if sessionsLoading {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
@@ -323,6 +331,74 @@ struct LogPopoverView: View {
         }
         .frame(width: 210)
         .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    /// A Devin run has no bridge session, so without this row the sidebar says
+    /// "No sessions" while the live stream is running in the right-hand pane.
+    private func devinSessionRow(_ sessionId: String) -> some View {
+        let isLive = DevinRunner.shared.isRunning(subworkerName)
+        let isSelected = selectedSessionId == sessionId
+        return Button(action: { selectDevinSession(sessionId) }) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(isLive ? Color.red : Color.secondary.opacity(0.45))
+                        .frame(width: 6, height: 6)
+                    Text(isLive ? "Devin · live" : "Devin · last run")
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                        .foregroundColor(isSelected ? .white : .primary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                Text(sessionId)
+                    .font(.caption2)
+                    .foregroundColor(isSelected ? .white.opacity(0.7) : .secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(isSelected ? Color.accentColor : Color.clear)
+            .cornerRadius(4)
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// Selecting the Devin row means "show the live stream": there is no
+    /// transcript on the bridge for this session, so every fetch is skipped and
+    /// the store is pointed at the run's own session.
+    private func selectDevinSession(_ sessionId: String) {
+        selectedSessionId = sessionId
+        selectedSessionChanged = true
+        isPinnedToBottom = true
+        messages = []
+        messagesError = nil
+        messagesLoading = false
+        verticalTodos = []
+        oldestLoadedMessageId = nil
+        hasMoreMessages = false
+        isLoadingMoreMessages = false
+        // Point the store at the run's own session so `visibleEntries`
+        // keeps serving the live stream instead of a transcript that does
+        // not exist on the bridge.
+        LivestreamStore.shared.selectSession(agent: subworkerName, sessionId: sessionId)
+        subagentKeys = []
+        expandedSubagent = nil
+        stopAllSubagentPolling()
+    }
+
+    /// Opens the log viewer on the live run instead of on last week's session.
+    /// One shot per Devin session: once the user picks another session, the
+    /// panel must not yank the selection back on every token.
+    private func autoSelectDevinRunIfNeeded() {
+        guard DevinRunner.shared.isRunning(subworkerName),
+              let sid = DevinRunner.shared.session(for: subworkerName),
+              autoSelectedDevinSession != sid
+        else { return }
+        autoSelectedDevinSession = sid
+        guard selectedSessionId != sid else { return }
+        selectDevinSession(sid)
     }
 
     private func sessionRow(_ session: SessionItem) -> some View {
@@ -1039,6 +1115,8 @@ struct LogPopoverView: View {
     }
 
     private var liveWaitingView: some View {
+        let isDevin = DevinRunner.shared.isRunning(subworkerName)
+        let devinSession = DevinRunner.shared.session(for: subworkerName)
         let elapsed: String = {
             guard let start = liveStartedAt else { return "" }
             let s = Int(Date().timeIntervalSince(start))
@@ -1063,13 +1141,15 @@ struct LogPopoverView: View {
                         .font(.caption).foregroundColor(.primary)
                     Spacer()
                 }
-                Text("Connecting to opencode • waiting for first token")
+                Text(isDevin ? "Devin is warming up (MCP servers) • waiting for first token"
+                             : "Connecting to opencode • waiting for first token")
                     .font(.caption2).foregroundColor(.secondary)
                 HStack(spacing: 4) {
                     Circle().fill(Color.green).frame(width: 6, height: 6).opacity(0.9)
-                    Text("WS: streaming").font(.system(size: 9, design: .monospaced)).foregroundColor(.secondary)
+                    Text(isDevin ? "Devin · ACP" : "WS: streaming").font(.system(size: 9, design: .monospaced)).foregroundColor(.secondary)
                     Spacer()
-                    Text("Session will appear when opencode creates it").font(.system(size: 9)).foregroundColor(.secondary.opacity(0.7))
+                    Text(isDevin ? (devinSession.map { "Session \($0)" } ?? "Session pending")
+                                 : "Session will appear when opencode creates it").font(.system(size: 9)).foregroundColor(.secondary.opacity(0.7))
                 }
             }
             .padding(10)
@@ -1087,6 +1167,7 @@ struct LogPopoverView: View {
             self.liveRunning = true
             self.liveStartedAt = Date()
             self.liveTick = 0
+            self.autoSelectedDevinSession = nil
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.fetchSessions() }
         }
         liveCompletedObserver = NotificationCenter.default.addObserver(forName: SubworkerManager.subworkerCompletedNotification, object: nil, queue: .main) { note in
@@ -1138,6 +1219,9 @@ struct LogPopoverView: View {
         let t = Timer(timeInterval: 1.8, repeats: true) { _ in
             Task { @MainActor in
                 guard let sid = self.selectedSessionId else { return }
+                // Nothing to fetch for a Devin run: the pane is fed by the
+                // store, so waking this timer for it is pure overhead.
+                if DevinRunner.shared.session(for: self.subworkerName) == sid { return }
                 if self.liveRunning || self.hasLiveContent(for: self.subworkerName) {
                     self.fetchMessages(sessionId: sid, showSpinner: false)
                 }
@@ -1153,6 +1237,12 @@ struct LogPopoverView: View {
     }
 
     private func checkInitialRunningState() {
+        // A Devin run is invisible to the bridge: `/status` says not running
+        // while the agent is mid-run, so ask the runner first.
+        if DevinRunner.shared.isRunning(subworkerName) {
+            liveRunning = true
+            if liveStartedAt == nil { liveStartedAt = Date() }
+        }
         guard let url = URL(string: "\(baseURL)/status") else { return }
         URLSession.shared.dataTask(with: EliaAuth.authorize(url)) { data, _, _ in
             guard let data = data,
@@ -1585,13 +1675,19 @@ struct LogPopoverView: View {
         loadedBatchCount += 1
         hasMoreSessions = end < allParsed.count
 
-        if selectedSessionId == nil, let first = sessions.first {
-            selectedSessionId = first.id
-            isPinnedToBottom = true
-            messageFetchLimit = 20
-            hasMoreMessages = true
-            isLoadingMoreMessages = false
-            fetchMessages(sessionId: first.id)
+        if selectedSessionId == nil {
+            // A Devin run is live: open on it, not on last week's session.
+            if DevinRunner.shared.isRunning(subworkerName),
+               let devin = DevinRunner.shared.session(for: subworkerName) {
+                selectDevinSession(devin)
+            } else if let first = sessions.first {
+                selectedSessionId = first.id
+                isPinnedToBottom = true
+                messageFetchLimit = 20
+                hasMoreMessages = true
+                isLoadingMoreMessages = false
+                fetchMessages(sessionId: first.id)
+            }
         }
     }
 
@@ -1824,6 +1920,17 @@ struct LogPopoverView: View {
     // MARK: - Fetch Messages
 
     private func fetchMessages(sessionId: String, showSpinner: Bool = true, before: String? = nil, prepend: Bool = false) {
+        // Devin sessions exist only inside `devin acp`: the bridge has no
+        // transcript for them, and a GET here would paint an error over the
+        // live stream the pane is already showing. Guarded assignments so a
+        // 1.8 s poll cannot invalidate the whole panel for an unchanged value.
+        if DevinRunner.shared.session(for: subworkerName) == sessionId {
+            if !messages.isEmpty { messages = [] }
+            if messagesError != nil { messagesError = nil }
+            if messagesLoading { messagesLoading = false }
+            hasMoreMessages = false
+            return
+        }
         var comps = URLComponents(string: "\(baseURL)/sessions/\(subworkerName)")
         comps?.queryItems = [
             URLQueryItem(name: "session_id", value: sessionId),

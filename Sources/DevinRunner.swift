@@ -23,6 +23,18 @@ final class DevinRunner {
     /// dropped rather than queued — same semantics as a busy subworker.
     private var tasks: [String: Task<Void, Never>] = [:]
 
+    /// agent name -> session id of its last `devin acp` run. The Bun bridge
+    /// never sees a Devin session, so this is the only record the Log viewer
+    /// can use to show a row for a Devin run instead of an empty sidebar.
+    private(set) var sessions: [String: String] = [:]
+
+    /// True while this agent has a Devin run in flight. The bridge's `/status`
+    /// cannot know about it, so every "is it running?" check has to OR this in.
+    func isRunning(_ agent: String) -> Bool { tasks[agent] != nil }
+
+    /// Session id of this agent's current (or most recent) Devin run.
+    func session(for agent: String) -> String? { sessions[agent] }
+
     /// True when agent runs should go to `devin` instead of BunControl:
     /// a model is configured AND the binary resolves.
     var isEnabled: Bool {
@@ -78,9 +90,27 @@ final class DevinRunner {
         // like subworker_started does for bridge runs.
         LivestreamStore.shared.noteRunStarted(agent: agent)
 
+        // The bridge has no idea this run exists, so it never sends the
+        // lifecycle events every surface listens to. Posting the same two
+        // notifications keeps the run popup, the log viewer and the notch on
+        // one contract instead of leaving Devin runs invisible to all three.
+        NotificationCenter.default.post(
+            name: SubworkerManager.subworkerStartedNotification,
+            object: nil,
+            userInfo: ["name": agent]
+        )
+
         let finish: @Sendable (String?) -> Void = { [weak self] error in
             Task { @MainActor in
                 self?.tasks[agent] = nil
+                var info: [String: Any] = ["name": agent]
+                if let sid = self?.sessions[agent] { info["session_id"] = sid }
+                if let error, !error.isEmpty { info["error"] = error }
+                NotificationCenter.default.post(
+                    name: SubworkerManager.subworkerCompletedNotification,
+                    object: nil,
+                    userInfo: info
+                )
                 onFinish?(agent, error)
             }
         }
@@ -95,9 +125,10 @@ final class DevinRunner {
                 // session/update notifications -> the shared live feed.
                 Task { @MainActor in
                     if let sessionId {
+                        DevinRunner.shared.sessions[agent] = sessionId
                         LivestreamStore.shared.observeLive(agent: agent, sessionId: sessionId)
                     }
-                    DevinRunner.translate(update: update, agent: agent)
+                    DevinRunner.translate(update: update, agent: agent, sessionId: sessionId)
                 }
             }
             do {
@@ -117,21 +148,21 @@ final class DevinRunner {
     /// kinds the UI understands are translated; everything else
     /// (usage_update, available_commands_update, session_info_update, …)
     /// is dropped here, before it can reach a log.
-    private static func translate(update: [String: Any], agent: String) {
+    private static func translate(update: [String: Any], agent: String, sessionId: String?) {
         guard let kind = update["sessionUpdate"] as? String else { return }
         switch kind {
         case "agent_message_chunk":
             if let text = chunkText(update) {
-                LivestreamStore.shared.appendDelta(agent: agent, field: "text", delta: text)
+                LivestreamStore.shared.appendDelta(agent: agent, field: "text", delta: text, sessionId: sessionId)
             }
         case "agent_thought_chunk":
             if let text = chunkText(update) {
-                LivestreamStore.shared.appendDelta(agent: agent, field: "reasoning", delta: text)
+                LivestreamStore.shared.appendDelta(agent: agent, field: "reasoning", delta: text, sessionId: sessionId)
             }
         case "tool_call":
-            emitToolCall(update, agent: agent, final: false)
+            emitToolCall(update, agent: agent, sessionId: sessionId, final: false)
         case "tool_call_update":
-            emitToolCall(update, agent: agent, final: true)
+            emitToolCall(update, agent: agent, sessionId: sessionId, final: true)
         default:
             break
         }
@@ -149,10 +180,11 @@ final class DevinRunner {
     /// same JSON shape the OpenCode bridge emits ({"tool","input","output"}).
     /// Updates only emit once the call settles so one tool does not become
     /// a dozen rows.
-    private static func emitToolCall(_ update: [String: Any], agent: String, final: Bool) {
+    private static func emitToolCall(_ update: [String: Any], agent: String,
+                                     sessionId: String?, final: Bool) {
+        let name = (update["kind"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (update["title"] as? String) ?? "tool"
         if !final {
-            let name = (update["kind"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? (update["title"] as? String) ?? "tool"
             var payload: [String: Any] = ["tool": name]
             if let raw = update["rawInput"] {
                 payload["input"] = stringify(raw)
@@ -161,17 +193,17 @@ final class DevinRunner {
             }
             if let data = try? JSONSerialization.data(withJSONObject: payload),
                let json = String(data: data, encoding: .utf8) {
-                LivestreamStore.shared.appendDelta(agent: agent, field: "tool", delta: json)
+                LivestreamStore.shared.appendDelta(agent: agent, field: "tool", delta: json, sessionId: sessionId)
             }
             return
         }
         let status = (update["status"] as? String) ?? ""
         guard status == "completed" || status == "failed" else { return }
-        var payload: [String: Any] = ["tool": "tool"]
+        var payload: [String: Any] = ["tool": name]
         payload["output"] = toolOutputText(update)
         if let data = try? JSONSerialization.data(withJSONObject: payload),
            let json = String(data: data, encoding: .utf8) {
-            LivestreamStore.shared.appendDelta(agent: agent, field: "tool", delta: json)
+            LivestreamStore.shared.appendDelta(agent: agent, field: "tool", delta: json, sessionId: sessionId)
         }
     }
 
@@ -361,15 +393,19 @@ private final class DevinACPClient {
         guard !data.isEmpty else { return }
         bufferLock.lock()
         lineBuffer.append(data)
-        var lines: [Data] = []
-        while let nl = lineBuffer.firstIndex(of: 0x0A) {
-            lines.append(lineBuffer[..<nl])
-            lineBuffer.removeSubrange(...nl)
+        // Split once on the last newline. Dropping each consumed prefix in a
+        // loop is O(remaining) per line, so a burst of n updates cost n²; this
+        // keeps one pass over the buffer however chatty the agent gets.
+        guard let lastNL = lineBuffer.lastIndex(of: 0x0A) else {
+            bufferLock.unlock()
+            return
         }
+        let complete = lineBuffer[...lastNL]
+        lineBuffer = Data(lineBuffer[lineBuffer.index(after: lastNL)...])
         bufferLock.unlock()
 
-        for line in lines where !line.isEmpty {
-            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any]
+        for line in complete.split(separator: 0x0A) where !line.isEmpty {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any]
             else { continue }
             handle(obj)
         }

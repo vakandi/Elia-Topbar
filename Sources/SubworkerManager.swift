@@ -532,10 +532,27 @@ final class SubworkerManager: ObservableObject {
             if let v = info.variant { modelVariants[name] = v }
         }
 
-        subworkers = parsed
+        subworkers = withLocalDevinRuns(parsed)
         recalculateCounts()
         AppLog.d("status_update total=\(parsed.count) running=\(runningCount) ws=\(wsConnected) hasError=\(hasError) statusError=\(statusError ?? "-") lastError=\(lastError ?? "-")")
         noteModelsVersion(from: json)
+    }
+
+    /// A Devin run never reaches the bridge, so the bridge's snapshot always
+    /// says `running: false` for an agent that is mid-run right now. The local
+    /// run is the truth: without this the menu, the run popup header and the
+    /// running counters flip to "done" seconds after a Devin run starts.
+    private func withLocalDevinRuns(_ parsed: [SubworkerInfo]) -> [SubworkerInfo] {
+        let live = Set(DevinRunner.shared.activeAgents)
+        guard !live.isEmpty else { return parsed }
+        return parsed.map { info in
+            guard live.contains(info.name) else { return info }
+            var copy = info
+            copy.running = true
+            copy.lastError = nil
+            copy.lastErrorAt = nil
+            return copy
+        }
     }
 
     private func handleInitialStatus(_ json: [String: Any]) {
@@ -570,7 +587,7 @@ final class SubworkerManager: ObservableObject {
             parsed.append(info)
         }
 
-        subworkers = parsed
+        subworkers = withLocalDevinRuns(parsed)
         for sw in parsed {
             if let m = sw.model, !m.isEmpty { modelSelections[sw.name] = m }
             if let v = sw.variant { modelVariants[sw.name] = v }

@@ -300,6 +300,11 @@ import EliaTopBarKit
             return
         }
 
+        // A Devin run has no bridge transcript, so anything arriving here is a
+        // previous session's. Merging it into the live bucket is what spliced
+        // last week's tool cards on top of a run that just started.
+        if DevinRunner.shared.isRunning(agent) { return }
+
         var current = streams[agent]!.entries
         streamSession[agent] = sessionId
         if current.isEmpty {
