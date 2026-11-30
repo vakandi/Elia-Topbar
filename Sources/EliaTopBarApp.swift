@@ -2323,7 +2323,21 @@ if let popover = subworkerLogPopover {
               let modelID = info["model"] else { return }
         let variant = info["variant"] ?? ""
         subworkerManager.setModel(modelID, variant: variant, for: name)
+        // Picking an opencode model is an explicit "leave Devin": the CLI's
+        // global `agent.model` otherwise keeps routing every run to Devin and
+        // the header keeps saying Devin no matter what was just chosen.
+        clearDevinSelection()
         setupMenu()
+    }
+
+    /// Drop the Devin CLI selection so `DevinRunner.isEnabled` turns false and
+    /// the agent falls back to its opencode model. The UserDefaults pair is
+    /// only a label cache; leaving it behind made the menu keep showing Devin
+    /// after the CLI config had already been cleared.
+    private func clearDevinSelection() {
+        try? DevinConfig.clearModel()
+        UserDefaults.standard.removeObject(forKey: "devin.model")
+        UserDefaults.standard.removeObject(forKey: "devin.modelLabel")
     }
 
     @objc private func toggleMainAgent(_ sender: NSMenuItem) {
@@ -2573,6 +2587,7 @@ if let popover = subworkerLogPopover {
                     for: name,
                     providerBaseURL: server.baseURL
                 )
+                self.clearDevinSelection()
                 self.showTopbarToast(emoji: "🖥️", message: "\(name) → \(modelID)", spinning: false, autoHideAfter: 5)
                 self.localModelWindow?.close()
                 self.setupMenu()
@@ -2608,9 +2623,10 @@ if let popover = subworkerLogPopover {
     /// the agent should display its opencode roster model. The CLI config is
     /// authoritative; the saved UserDefaults pair is only a label cache.
     private func devinDisplayModel() -> String? {
-        let uid = DevinConfig.currentModel()
-            ?? UserDefaults.standard.string(forKey: "devin.model")
-        guard let uid, !uid.isEmpty else { return nil }
+        // The CLI config is authoritative: no UserDefaults fallback, or a
+        // stale label outlives the selection and the menu keeps showing Devin
+        // after the user switched the agent back to an opencode model.
+        guard let uid = DevinConfig.currentModel(), !uid.isEmpty else { return nil }
         let savedUID = UserDefaults.standard.string(forKey: "devin.model")
         let label = (savedUID == uid)
             ? UserDefaults.standard.string(forKey: "devin.modelLabel")

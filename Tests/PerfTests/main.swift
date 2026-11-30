@@ -481,6 +481,16 @@ do {
     check("applyModel overwrites model",
           DevinConfig.currentModel() == "swe-2-flash-medium",
           "got \(DevinConfig.currentModel() ?? "nil")")
+
+    try DevinConfig.clearModel()
+    check("clearModel removes agent.model", DevinConfig.currentModel() == nil,
+          "got \(DevinConfig.currentModel() ?? "nil")")
+    let cleared = try JSONSerialization.jsonObject(
+        with: Data(contentsOf: file)) as? [String: Any]
+    let clearedAgent = cleared?["agent"] as? [String: Any]
+    check("clearModel preserves sibling keys",
+          clearedAgent?["verbosity"] as? String == "high" && cleared?["other"] as? Int == 1,
+          "agent=\(String(describing: clearedAgent))")
 }
 
 // reset_state.json fallback decode: ISO datetimes become epochs

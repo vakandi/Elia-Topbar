@@ -183,6 +183,24 @@ public enum DevinConfig {
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
     }
+
+    /// Remove `agent.model` so the CLI falls back to its default and
+    /// `DevinRunner.isEnabled` turns false — the route back to BunControl.
+    /// Sibling keys (`agent.verbosity`, top-level settings) are preserved;
+    /// an `agent` section left empty is dropped.
+    public static func clearModel() throws {
+        guard let data = try? Data(contentsOf: configFile),
+              var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var agent = json["agent"] as? [String: Any] else { return }
+        agent.removeValue(forKey: "model")
+        if agent.isEmpty {
+            json.removeValue(forKey: "agent")
+        } else {
+            json["agent"] = agent
+        }
+        let out = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
+        try out.write(to: configFile, options: .atomic)
+    }
 }
 
 public enum DevinError: LocalizedError {
