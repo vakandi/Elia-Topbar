@@ -282,6 +282,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         subworkerManager.start()
         subworkerManager.fetchModels()
+
+        // Local trigger endpoint for the macOS popup daemon: a "confirm" click
+        // has to go through the same path as the menu, otherwise a Devin agent
+        // would be triggered on the Bun bridge instead of `devin acp`.
+        TriggerServer.shared.onTrigger = { [weak self] name, prompt, respond in
+            guard let self else {
+                respond(false, "EliaTopBar is shutting down")
+                return
+            }
+            let roster = self.subworkerManager.subworkers
+            if !roster.isEmpty, !roster.contains(where: { $0.name == name }) {
+                respond(false, "unknown agent '\(name)'")
+                return
+            }
+            let routed = DevinRunner.shared.isEnabled ? "devin" : "bun"
+            self.subworkerManager.triggerSubworker(name, prompt: prompt) { ok, detail in
+                respond(ok, ok ? routed : detail)
+            }
+        }
+        TriggerServer.shared.start()
         NotificationCenter.default.addObserver(self, selector: #selector(handleRunPopupEnabledChanged), name: .eliaRunPopupEnabledChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleShowMiniBubble(_:)), name: .eliaShowMiniBubble, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleCloseLogViewer), name: .eliaCloseLogViewer, object: nil)

@@ -904,7 +904,8 @@ final class SubworkerManager: ObservableObject {
     /// - Parameter prompt: when set, it replaces the agent's `PROMPT.md` for
     ///   that run. The bridge takes it verbatim, so the caller must send the
     ///   full prompt — see `VoicePromptBuilder`.
-    func triggerSubworker(_ name: String, prompt: String? = nil) {
+    func triggerSubworker(_ name: String, prompt: String? = nil,
+                          completion: ((Bool, String) -> Void)? = nil) {
         // Devin-direct routing: when the CLI config carries a model, agent
         // runs go straight to `devin acp` and never touch this bridge. The
         // running flag is flipped locally — it is what drives the topbar
@@ -926,9 +927,13 @@ final class SubworkerManager: ObservableObject {
                 }
                 self.recalculateCounts()
             }
+            completion?(true, "devin")
             return
         }
-        guard let url = URL(string: "\(baseURL)/trigger/\(name)") else { return }
+        guard let url = URL(string: "\(baseURL)/trigger/\(name)") else {
+            completion?(false, "invalid trigger URL")
+            return
+        }
         AppLog.d("Triggering subworker: \(name)")
         var request = EliaAuth.authorize(url)
         request.httpMethod = "POST"
@@ -946,16 +951,21 @@ final class SubworkerManager: ObservableObject {
                 if let error {
                     AppLog.d("Trigger error: \(error.localizedDescription)")
                     self?.lastError = "Trigger failed: \(error.localizedDescription)"
-                } else if let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                    completion?(false, error.localizedDescription)
+                } else if let http = response as? HTTPURLResponse,
+                          http.statusCode == 200 || http.statusCode == 202 {
                     AppLog.d("Triggered \(name) successfully")
                     if let idx = self?.subworkers.firstIndex(where: { $0.name == name }) {
                         self?.subworkers[idx].running = true
                         self?.subworkers[idx].lastError = nil
                     }
                     self?.recalculateCounts()
+                    completion?(true, "bun")
                 } else {
-                    AppLog.d("Trigger failed: \(name) status=\((response as? HTTPURLResponse)?.statusCode ?? -1)")
-                    self?.lastError = "Trigger failed: \(name) HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)"
+                    let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                    AppLog.d("Trigger failed: \(name) status=\(status)")
+                    self?.lastError = "Trigger failed: \(name) HTTP \(status)"
+                    completion?(false, "HTTP \(status)")
                 }
             }
         }.resume()
