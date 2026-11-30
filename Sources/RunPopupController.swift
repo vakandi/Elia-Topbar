@@ -263,8 +263,11 @@ struct RunPopupView: View {
     @State private var draggableEnabledState: Bool = UserDefaults.standard.bool(forKey:"dropDraggableEnabled")
     @State private var draggableObserver: NSObjectProtocol?
     @State private var isPinnedToBottom: Bool = true
-    @State private var pendingBubbleScroll: DispatchWorkItem? = nil
-    @State private var pendingPinnedFalse: DispatchWorkItem? = nil
+    @State private var bubbleScrollScheduled = false
+    /// Content top (minY) when the view was last at the bottom. A follow-scroll
+    /// moves the content up; only a genuine user scroll-up moves the top down,
+    /// which is the sole signal allowed to unpin the transcript.
+    @State private var pinnedBubbleTopMinY: CGFloat = 0
     private static let bubbleBottomId = "run-bubble-bottom"
     private static let bubbleScrollSpace = "run-bubble-scroll"
     @ObservedObject private var feed: LivestreamStore.AgentFeed
@@ -548,13 +551,28 @@ struct RunPopupView: View {
             if let photo=ProfilePhotos.shared.photo(for:agentName){ Image(nsImage:photo).resizable().scaledToFill().frame(width:16,height:16).clipShape(photoClip(16)).overlay(photoClip(16).stroke(Color.primary.opacity(0.12),lineWidth:0.5)) } else { ZStack{ photoClip(16).fill(Color.accentColor.opacity(0.22)); Text(agentMonogram).font(.system(size:7,weight:.bold)).foregroundColor(.accentColor) }.frame(width:16,height:16) }
         }
     }
-    private struct RunBubbleBottomKey: PreferenceKey { static var defaultValue: CGFloat=0; static func reduce(value:inout CGFloat,nextValue:()->CGFloat){ value=nextValue() } }
+    private struct RunBubbleFrameKey: PreferenceKey {
+        static var defaultValue: CGRect = .zero
+        static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+    }
+    /// Throttled follow-scroll: at most one scroll per 50 ms, but never a
+    /// debounce — a debounce starves under a continuous stream of deltas
+    /// (each delta cancels the previous work item and the scroll never lands).
     private func requestBubbleScroll(proxy: ScrollViewProxy, force: Bool=false){
         guard force || isPinnedToBottom else { return }
-        pendingBubbleScroll?.cancel()
-        let w=DispatchWorkItem{ withAnimation(.easeOut(duration:0.15)){ proxy.scrollTo(Self.bubbleBottomId, anchor:.bottom) } }
-        pendingBubbleScroll=w
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.05, execute:w)
+        if force {
+            withAnimation(.easeOut(duration:0.15)){ proxy.scrollTo(Self.bubbleBottomId, anchor:.bottom) }
+            return
+        }
+        guard !bubbleScrollScheduled else { return }
+        bubbleScrollScheduled = true
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.05){
+            bubbleScrollScheduled = false
+            guard isPinnedToBottom else { return }
+            // Follow-scrolls land without animation: one per message would
+            // stack into lag while the agent streams.
+            proxy.scrollTo(Self.bubbleBottomId, anchor:.bottom)
+        }
     }
     private var storeEntries: [RunLiveEntry] {
         feed.entries.map { e in
@@ -694,23 +712,32 @@ struct RunPopupView: View {
                                 }
                             }
                             Color.clear.frame(height:1).id(Self.bubbleBottomId)
-                                .background(GeometryReader{ g in Color.clear.preference(key: RunBubbleBottomKey.self, value: g.frame(in:.named(Self.bubbleScrollSpace)).maxY) })
-                        }.frame(maxWidth:.infinity, alignment:.leading).padding(.bottom, 24)
+                        }
+                        .frame(maxWidth:.infinity, alignment:.leading)
+                        .padding(.bottom, 24)
+                        .background(GeometryReader{ g in
+                            Color.clear.preference(
+                                key: RunBubbleFrameKey.self,
+                                value: g.frame(in:.named(Self.bubbleScrollSpace))
+                            )
+                        })
                     }
                     .coordinateSpace(name: Self.bubbleScrollSpace)
-                    .onPreferenceChange(RunBubbleBottomKey.self){ maxY in
-                        let atBottom = maxY <= outer.size.height + 24
+                    .onPreferenceChange(RunBubbleFrameKey.self){ frame in
+                        let atBottom = frame.maxY <= outer.size.height + 24
                         if atBottom {
-                            pendingPinnedFalse?.cancel(); pendingPinnedFalse=nil
+                            pinnedBubbleTopMinY = frame.minY
                             if !isPinnedToBottom { isPinnedToBottom = true }
-                        } else {
-                            if isPinnedToBottom {
-                                pendingPinnedFalse?.cancel()
-                                let work = DispatchWorkItem { isPinnedToBottom = false }
-                                pendingPinnedFalse = work
-                                DispatchQueue.main.asyncAfter(deadline: .now()+0.08, execute: work)
-                            }
+                        } else if frame.minY > pinnedBubbleTopMinY + 24 {
+                            // Genuine user scroll-up: the top of the content moved
+                            // down. Rows appended below a pinned view move maxY
+                            // only, so a follow-scroll never trips this branch —
+                            // that was the bug that froze auto-follow after the
+                            // first chunk taller than the tolerance.
+                            if isPinnedToBottom { isPinnedToBottom = false }
                         }
+                        // Else: content grew beneath the pinned view while a
+                        // follow-scroll is landing — hold the pin.
                     }
                     .onChange(of: storeEntries){ _ in requestBubbleScroll(proxy: proxy) }
                     .onAppear{
@@ -721,7 +748,7 @@ struct RunPopupView: View {
                     }
                     .overlay(alignment:.bottom){
                         if !isPinnedToBottom && !storeEntries.isEmpty {
-                            Button(action: { pendingPinnedFalse?.cancel(); pendingPinnedFalse=nil; isPinnedToBottom=true; requestBubbleScroll(proxy: proxy, force:true) }){
+                            Button(action: { isPinnedToBottom=true; requestBubbleScroll(proxy: proxy, force:true) }){
                                 Image(systemName:"arrow.down").font(.system(size:9, weight:.bold)).foregroundColor(.white).frame(width:22,height:22).background(Circle().fill(Color.accentColor)).shadow(color:.black.opacity(0.22), radius:4, x:0,y:2)
                             }.buttonStyle(.plain).padding(.bottom,6).transition(.scale.combined(with:.opacity))
                         }
