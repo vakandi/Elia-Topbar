@@ -404,7 +404,7 @@ struct RunPopupView: View {
         .animation(.easeInOut(duration:0.22), value: showSticker)
         .animation(.easeInOut(duration:0.2), value: effectiveTodos.isEmpty)
         .animation(.easeInOut(duration:0.2), value: subagentKeys.isEmpty)
-        .onAppear{ AppLog.important("POPUP-APPEARED-AGENT \(agentName)"); showStickerPinned=false; isHoveringLive=false; historyReady=false; verticalTodos=[]; subagentKeys=[]; expandedSubagent=nil; sawRunning=false; showDoneOverlay=false; doneCloseScheduled=false; isLockedCached=RunPopupController.shared.isLocked(for: agentName); draggableEnabledState=UserDefaults.standard.bool(forKey:"dropDraggableEnabled"); observeDraggable(); observeRunStarted(); observeCompleted(); observeTraffic(); fetchAgentStatus(); fetchRunHistory(); observeLogs(); startTick(); startStatusRefresh() }.onDisappear{ if let o=observer{NotificationCenter.default.removeObserver(o)}; if let c=completedObserver{NotificationCenter.default.removeObserver(c)}; if let b=bannerObserver{NotificationCenter.default.removeObserver(b)}; if let d=draggableObserver{NotificationCenter.default.removeObserver(d)}; if let r=runStartedObserver{NotificationCenter.default.removeObserver(r)}; if let t=trafficObserver{NotificationCenter.default.removeObserver(t)}; releaseTimers() }.onHover{ h in RunPopupController.shared.setHover(h, for:agentName) }
+        .onAppear{ AppLog.important("POPUP-APPEARED-AGENT \(agentName)"); showStickerPinned=false; isHoveringLive=false; historyReady=false; verticalTodos=[]; subagentKeys=[]; expandedSubagent=nil; sawRunning=false; showDoneOverlay=false; doneCloseScheduled=false; isLockedCached=RunPopupController.shared.isLocked(for: agentName); draggableEnabledState=UserDefaults.standard.bool(forKey:"dropDraggableEnabled"); observeDraggable(); observeRunStarted(); observeCompleted(); observeTraffic(); observeLogs(); fetchAgentStatus(); fetchRunHistory(); startTick(); startStatusRefresh() }.onDisappear{ if let o=observer{NotificationCenter.default.removeObserver(o)}; if let c=completedObserver{NotificationCenter.default.removeObserver(c)}; if let b=bannerObserver{NotificationCenter.default.removeObserver(b)}; if let d=draggableObserver{NotificationCenter.default.removeObserver(d)}; if let r=runStartedObserver{NotificationCenter.default.removeObserver(r)}; if let t=trafficObserver{NotificationCenter.default.removeObserver(t)}; releaseTimers() }.onHover{ h in RunPopupController.shared.setHover(h, for:agentName) }
         .onChange(of: showStickerPinned){ _ in updatePanelForSubagents() }
         .onChange(of: isHoveringLive){ _ in updatePanelForSubagents() }
         .onReceive(LivestreamStore.shared.throttled){ agent in if agent==agentName { refreshSubagentsFromLive(); feed.reload() } }
@@ -1106,10 +1106,33 @@ struct RunPopupView: View {
     }
 
     private func fetchRunHistory(){
-        // Empty state on open: never merge the previous session here. Live
-        // WebSocket events via observeLogs() populate entries, todos and
-        // subagents as soon as the agent actually produces new output.
-        Task { @MainActor in self.historyReady = true }
+        // The panel can open (or reopen) after the first frames already landed, and
+        // the WebSocket only carries what happens from now on. Backfill the run the
+        // bridge currently marks "▶ Running" so a silent model, a late open or a
+        // reconnect never leaves the panel empty. A finished session is never
+        // merged here: only the live row is eligible.
+        guard let url = URL(string: "\(baseURL)/sessions/\(agentName)/list") else { historyReady = true; return }
+        URLSession.shared.dataTask(with: EliaAuth.authorize(url)){ data,_,_ in
+            guard let data=data,
+                  let json=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+                  let rawSessions=json["sessions"] as? [[String:Any]],
+                  let running=rawSessions.first(where: { ($0["title"] as? String) == "▶ Running" }),
+                  let sid=running["session_id"] as? String, !sid.isEmpty else {
+                Task { @MainActor in self.historyReady = true }
+                return
+            }
+            Task { @MainActor in
+                // A different session id than the one this panel was showing means a
+                // new run started while the popup stayed open and its start event was
+                // missed (WS reconnect). Treat it as a run boundary, then backfill.
+                if let known = self.runSessionId, known != sid {
+                    LivestreamStore.shared.noteRunStarted(agent: self.agentName)
+                    self.sawFrameForRun = false
+                }
+                self.runSessionId = sid
+                self.fetchMessagesForHistory(sessionId: sid)
+            }
+        }.resume()
     }
     /// The session row used to only close the menu, so picking an old session left the
     /// live run on screen. This records the pick, tells the store which session the
