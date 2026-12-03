@@ -9,8 +9,8 @@
 # homebrew-<repo> directory, so this repo does not need to be renamed.
 
 cask "eliatopbar" do
-  version "3.1"
-  sha256 "84eeba092893b22b4c906a8ef70f6ee7ba96a590be2a88bdec3852fcda4fb9d8"
+  version "3.1.4"
+  sha256 "05cca44d05c2658cb56cc5e78bfd193d20e92e08686f486bf14191b6ad592e80"
 
   url "https://github.com/vakandi/Elia-Topbar/releases/download/v#{version}/EliaTopBar-v#{version}.dmg"
   name "EliaTopBar"
